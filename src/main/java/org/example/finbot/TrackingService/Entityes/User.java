@@ -1,4 +1,4 @@
-package org.example.finbot.TrackingService;
+package org.example.finbot.TrackingService.Entityes;
 
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;

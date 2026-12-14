@@ -53,7 +53,7 @@ public class FinBot extends TelegramLongPollingBot {
         if(text.equals("/start")){
             reply(chatId, trackingService.commandStart(update));
         }else{
-            reply(chatId, text);
+            reply(chatId, trackingService.commandAdd(update));
         }
     }
 
