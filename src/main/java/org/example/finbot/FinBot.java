@@ -52,6 +52,8 @@ public class FinBot extends TelegramLongPollingBot {
 
         if(text.equals("/start")){
             reply(chatId, trackingService.commandStart(update));
+        }else if(text.equals("Статистика за сегодня")){
+            reply(chatId, trackingService.getAllTransactionToDay(update));
         }else{
             reply(chatId, trackingService.commandAdd(update));
         }

@@ -1,8 +1,9 @@
-package org.example.finbot;
+package org.example.finbot.Parsers;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.extern.slf4j.Slf4j;
+import org.example.finbot.TrackingService.Category;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.stereotype.Service;
@@ -11,6 +12,7 @@ import org.springframework.web.client.RestClient;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.X509TrustManager;
+import java.math.BigDecimal;
 import java.net.http.HttpClient;
 import java.security.SecureRandom;
 import java.security.cert.X509Certificate;
@@ -167,7 +169,7 @@ public class GigaChatExpenseParser {
             return extractResult(response);
         } catch (Exception e) {
             log.error("GigaChat parse error for '{}'", userText, e);
-            return new ExpenseResult(0, "Другое");
+            return new ExpenseResult(BigDecimal.valueOf(0), Category.OTHER);
         }
     }
 
@@ -177,16 +179,51 @@ public class GigaChatExpenseParser {
             String content = root.path("choices").path(0).path("message").path("content").asText();
             content = content.replace("```json", "").replace("```", "").trim();
 
+            // Логируем сырой JSON для отладки
+            log.info("GigaChat raw JSON: {}", content);
+
             JsonNode json = objectMapper.readTree(content);
-            double amount = json.path("amount").asDouble(0);
+
+            // ✅ Универсальный парсинг: работает и с числом, и со строкой
+            BigDecimal amount = parseAmountFromJson(json);
             String category = json.path("category").asText("Другое");
+
             log.info("Parsed: amount={}, category={}", amount, category);
-            return new ExpenseResult(amount, category);
+            return new ExpenseResult(amount, Category.fromDisplayName(category));
         } catch (Exception e) {
             log.error("Failed to parse GigaChat response: {}", response, e);
-            return new ExpenseResult(0, "Другое");
+            return new ExpenseResult(BigDecimal.ZERO, Category.OTHER);
         }
     }
 
-    public record ExpenseResult(double amount, String category) {}
+    /**
+     * Универсальный парсер amount.
+     * Работает с: 130, "130", "130.5", "130,5", "130 рублей"
+     */
+    private BigDecimal parseAmountFromJson(JsonNode json) {
+        JsonNode amountNode = json.path("amount");
+
+        // Если это число (без кавычек): {"amount": 130}
+        if (amountNode.isNumber()) {
+            return amountNode.decimalValue();
+        }
+
+        // Если это строка (в кавычках): {"amount": "130"}
+        if (amountNode.isTextual()) {
+            String text = amountNode.asText().trim()
+                    .replace(",", ".")              // "130,5" → "130.5"
+                    .replaceAll("[^0-9.]", "");     // убираем всё кроме цифр и точки
+
+            try {
+                return new BigDecimal(text);
+            } catch (NumberFormatException e) {
+                log.warn("Failed to parse amount string: '{}'", amountNode.asText());
+                return BigDecimal.ZERO;
+            }
+        }
+
+        return BigDecimal.ZERO;
+    }
+
+    public record ExpenseResult(BigDecimal amount, Category category) {}
 }

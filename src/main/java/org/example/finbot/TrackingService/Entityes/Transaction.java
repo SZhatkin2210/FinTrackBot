@@ -45,4 +45,17 @@ public class Transaction {
         this.createdAt = LocalDateTime.now();
     }
 
+    @Override
+    public String toString() {
+        return "Transaction{" +
+                "id=" + id +
+                ", userId=" + userId +
+                ", amount=" + amount +
+                ", category=" + category +
+                ", createdAt=" + createdAt +
+                '}';
+    }
+
+
+
 }
