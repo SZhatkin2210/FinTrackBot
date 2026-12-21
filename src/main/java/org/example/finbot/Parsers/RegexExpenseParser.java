@@ -2,7 +2,7 @@ package org.example.finbot.Parsers;
 
 
 import lombok.extern.slf4j.Slf4j;
-import org.example.finbot.TrackingService.Category;
+import org.example.finbot.TrackingService.Entityes.Category;
 import org.springframework.stereotype.Service;
 
 import java.math.BigDecimal;
@@ -134,16 +134,10 @@ public class RegexExpenseParser {
             return null;
         }
 
-        String lower = text.toLowerCase().trim();
+        String lower =  text.toLowerCase().trim();
 
-        // 1. Ищем сумму
-        Matcher amountMatcher = AMOUNT_PATTERN.matcher(lower);
-        if (!amountMatcher.find()) {
-            return null; // Нет числа — не трата
-        }
-
-        BigDecimal amount = parseAmount(amountMatcher.group(1));
-        if (amount.compareTo(BigDecimal.ZERO) <= 0) {
+       BigDecimal amount = getAmount(text);
+        if (amount == null) {
             return null;
         }
 
@@ -180,6 +174,21 @@ public class RegexExpenseParser {
         }
 
         return bestCategory != null ? bestCategory : null;
+    }
+
+    public BigDecimal getAmount(String text) {
+        String lower = text.toLowerCase().trim();
+        // 1. Ищем сумму
+        Matcher amountMatcher = AMOUNT_PATTERN.matcher(lower);
+        if (!amountMatcher.find()) {
+            return null; // Нет числа — не трата
+        }
+
+        BigDecimal amount = parseAmount(amountMatcher.group(1));
+        if (amount.compareTo(BigDecimal.ZERO) <= 0) {
+            return null;
+        }
+        return amount;
     }
 
     public record SimpleResult(BigDecimal amount, Category category) {}

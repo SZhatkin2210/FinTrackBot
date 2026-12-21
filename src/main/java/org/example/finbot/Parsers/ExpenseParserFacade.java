@@ -1,13 +1,11 @@
 package org.example.finbot.Parsers;
 
 import lombok.extern.slf4j.Slf4j;
-import org.example.finbot.TrackingService.Category;
+import org.example.finbot.TrackingService.Entityes.Category;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import java.math.BigDecimal;
-import java.util.Set;
-import java.util.regex.Pattern;
 
 @Slf4j
 @Component
@@ -33,17 +31,33 @@ public class ExpenseParserFacade {
                                     regexResult.category(),
                                     Source.REGEX
             );
+        }else{
+            log.info("Regex parser MISS from text: " + userText);
         }
 
-        String normalizeText = normalizator.NormalizeText(userText);
-        var llmResult = llmParser.parse(userText);
-        if (llmResult.amount().intValue() > 0) {
+        BigDecimal amount = regexParser.getAmount(userText);
+        if (amount == null) {
+            log.info("Amount is null: " + userText);
+            return null;
+        }
+        String normalizedText = normalizator.NormalizeText(userText);
+
+        if (normalizedText.isBlank()) {
+            log.info("userText: " + userText + " is empty before normalizing");
+            return null;
+        }else{
+            log.info("normalizedText: " + normalizedText);
+        }
+        var llmResult = llmParser.parseCategory(userText, normalizedText);
+        if (llmResult != null) {
             log.info("text: " + userText + "parse is successful, parsingType is - LLM");
             return new ParseResult(
-                    llmResult.amount(),
-                    llmResult.category(),
+                    amount,
+                    Category.fromDisplayName(llmResult),
                     Source.LLM
             );
+        }else{
+            log.info("LLM parser MISS from text: " + userText);
         }
 
         return null;

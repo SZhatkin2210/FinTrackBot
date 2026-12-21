@@ -1,7 +1,6 @@
-package org.example.finbot.TrackingService;
+package org.example.finbot.TrackingService.Entityes;
 
 import lombok.Getter;
-import lombok.Setter;
 
 @Getter
 public enum Category {

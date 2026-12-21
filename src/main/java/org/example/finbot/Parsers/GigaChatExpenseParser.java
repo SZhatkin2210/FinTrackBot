@@ -3,8 +3,8 @@ package org.example.finbot.Parsers;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.extern.slf4j.Slf4j;
-import org.example.finbot.TrackingService.Category;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.cache.annotation.Cacheable;
 import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.web.client.RestClient;
@@ -12,7 +12,6 @@ import org.springframework.web.client.RestClient;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.X509TrustManager;
-import java.math.BigDecimal;
 import java.net.http.HttpClient;
 import java.security.SecureRandom;
 import java.security.cert.X509Certificate;
@@ -36,17 +35,19 @@ public class GigaChatExpenseParser {
     private final AtomicReference<String> accessToken = new AtomicReference<>();
     private volatile long tokenExpiresAt = 0;
 
+    // ✅ Промт изменён — просим только категорию, без amount
     private static final String SYSTEM_PROMPT = """
-            Ты парсер финансовых трат. Извлеки сумму и категорию из текста.
-            Категории: Еда, Транспорт, Развлечения, Здоровье, Одежда, Дом, Подписки, Образование, Подарки, Другое.
-            Ответь СТРОГО валидным JSON без пояснений и без markdown:
-            {"amount": число, "category": "категория"}
-            Примеры:
-            "хлеб 300" -> {"amount": 300, "category": "Еда"}
-            "такси 150 рублей" -> {"amount": 150, "category": "Транспорт"}
-            "купил кофе за 200" -> {"amount": 200, "category": "Еда"}
-            Если суммы нет или это не трата -> {"amount": 0, "category": "Другое"}
-            """;
+        Определи категорию траты. Категории: Еда, Транспорт, Развлечения, Здоровье, Одежда, Дом, Подписки, Образование, Подарки, Другое.
+        
+        Ответь JSON: {"category": "категория"}
+        
+        Примеры:
+        "хлеб 300" -> {"category": "Еда"}
+        "озон 700" -> {"category": "Дом"}
+        "такси 150" -> {"category": "Транспорт"}
+        "wildberries 1500" -> {"category": "Одежда"}
+        "Netflix 500" -> {"category": "Подписки"}
+        """;
 
     public GigaChatExpenseParser(
             @Value("${gigachat.auth-url}") String authUrl,
@@ -60,25 +61,20 @@ public class GigaChatExpenseParser {
         this.authorizationKey = authorizationKey;
         this.model = model;
 
-        // Создаём HttpClient, который игнорирует SSL-валидацию
         HttpClient insecureHttpClient = createInsecureHttpClient();
-        JdkClientHttpRequestFactory requestFactory = new JdkClientHttpRequestFactory(insecureHttpClient);
+        JdkClientHttpRequestFactory insecureFactory = new JdkClientHttpRequestFactory(insecureHttpClient);
 
         this.authClient = RestClient.builder()
                 .baseUrl(authUrl)
-                .requestFactory(requestFactory)
+                .requestFactory(insecureFactory)
                 .build();
         this.chatClient = RestClient.builder()
-                .requestFactory(requestFactory)
+                .requestFactory(insecureFactory)
                 .build();
 
         log.info("GigaChat parser initialized | model={}", model);
     }
 
-    /**
-     * Создаёт HttpClient, который доверяет ЛЮБЫМ SSL-сертификатам.
-     * ⚠️ ТОЛЬКО для разработки! В продакшене нужно импортировать сертификат Сбера в truststore.
-     */
     private HttpClient createInsecureHttpClient() {
         try {
             TrustManager[] trustAllCerts = new TrustManager[]{
@@ -102,8 +98,8 @@ public class GigaChatExpenseParser {
     }
 
     private String getAccessToken() {
-        long now = System.currentTimeMillis(); // ← миллисекунды, не секунды!
-        if (accessToken.get() != null && now < tokenExpiresAt - 300_000) { // 5 минут в мс
+        long now = System.currentTimeMillis();
+        if (accessToken.get() != null && now < tokenExpiresAt - 300_000) {
             return accessToken.get();
         }
         try {
@@ -121,15 +117,13 @@ public class GigaChatExpenseParser {
 
             JsonNode json = objectMapper.readTree(response);
 
-            // ✅ Сбер возвращает "access_token", а не "tok"
             if (!json.has("access_token")) {
                 log.error("GigaChat returned error: {}", response);
                 throw new RuntimeException("GigaChat auth failed: " + response);
             }
 
-            String token = json.get("access_token").asText(); // ← ИСПРАВЛЕНО
+            String token = json.get("access_token").asText();
 
-            // expires_at в миллисекундах (13 цифр)
             long expiresAt = json.has("expires_at")
                     ? json.get("expires_at").asLong()
                     : now + 1_800_000;
@@ -144,7 +138,22 @@ public class GigaChatExpenseParser {
         }
     }
 
-    public ExpenseResult parse(String userText) {
+    /**
+     * Парсит только категорию через LLM.
+     * Сумма извлекается regex'ом из исходного текста (в ExpenseParserFacade).
+     *
+     * @param userText       Оригинальный текст от пользователя
+     * @param normalizedText Нормализованный текст (ключ кэша)
+     * @return Название категории на русском языке, или null если не удалось определить
+     */
+    @Cacheable(
+            value = "llm_categories",
+            key = "#normalizedText",
+            unless = "#result == null"
+    )
+    public String parseCategory(String userText, String normalizedText) {
+        log.info("Cache miss from normalizedText={}", normalizedText);
+
         try {
             String token = getAccessToken();
 
@@ -166,64 +175,37 @@ public class GigaChatExpenseParser {
                     .retrieve()
                     .body(String.class);
 
-            return extractResult(response);
+            return extractCategory(response);
         } catch (Exception e) {
             log.error("GigaChat parse error for '{}'", userText, e);
-            return new ExpenseResult(BigDecimal.valueOf(0), Category.OTHER);
+            return null; // Возвращаем null при ошибке — не кэшируется
         }
     }
 
-    private ExpenseResult extractResult(String response) {
+    /**
+     * Извлекает только категорию из ответа LLM.
+     */
+    private String extractCategory(String response) {
         try {
             JsonNode root = objectMapper.readTree(response);
             String content = root.path("choices").path(0).path("message").path("content").asText();
             content = content.replace("```json", "").replace("```", "").trim();
 
-            // Логируем сырой JSON для отладки
             log.info("GigaChat raw JSON: {}", content);
 
             JsonNode json = objectMapper.readTree(content);
+            String category = json.path("category").asText(null);
 
-            // ✅ Универсальный парсинг: работает и с числом, и со строкой
-            BigDecimal amount = parseAmountFromJson(json);
-            String category = json.path("category").asText("Другое");
+            if (category == null || category.isBlank()) {
+                log.warn("GigaChat returned empty category");
+                return "Другое";
+            }
 
-            log.info("Parsed: amount={}, category={}", amount, category);
-            return new ExpenseResult(amount, Category.fromDisplayName(category));
+            log.info("Parsed category: {}", category);
+            return category;
         } catch (Exception e) {
             log.error("Failed to parse GigaChat response: {}", response, e);
-            return new ExpenseResult(BigDecimal.ZERO, Category.OTHER);
+            return null;
         }
     }
-
-    /**
-     * Универсальный парсер amount.
-     * Работает с: 130, "130", "130.5", "130,5", "130 рублей"
-     */
-    private BigDecimal parseAmountFromJson(JsonNode json) {
-        JsonNode amountNode = json.path("amount");
-
-        // Если это число (без кавычек): {"amount": 130}
-        if (amountNode.isNumber()) {
-            return amountNode.decimalValue();
-        }
-
-        // Если это строка (в кавычках): {"amount": "130"}
-        if (amountNode.isTextual()) {
-            String text = amountNode.asText().trim()
-                    .replace(",", ".")              // "130,5" → "130.5"
-                    .replaceAll("[^0-9.]", "");     // убираем всё кроме цифр и точки
-
-            try {
-                return new BigDecimal(text);
-            } catch (NumberFormatException e) {
-                log.warn("Failed to parse amount string: '{}'", amountNode.asText());
-                return BigDecimal.ZERO;
-            }
-        }
-
-        return BigDecimal.ZERO;
-    }
-
-    public record ExpenseResult(BigDecimal amount, Category category) {}
 }

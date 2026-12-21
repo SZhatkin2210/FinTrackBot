@@ -1,6 +1,7 @@
-package org.example.finbot;
+package org.example.finbot.Configs;
 
 import lombok.extern.slf4j.Slf4j;
+import org.example.finbot.FinBot;
 import org.springframework.context.annotation.Configuration;
 import org.telegram.telegrambots.meta.TelegramBotsApi;
 import org.telegram.telegrambots.meta.exceptions.TelegramApiException;

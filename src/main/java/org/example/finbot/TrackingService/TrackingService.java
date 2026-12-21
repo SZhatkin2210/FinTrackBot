@@ -1,10 +1,14 @@
 package org.example.finbot.TrackingService;
 
 import jakarta.transaction.Transactional;
+import lombok.extern.slf4j.Slf4j;
 import org.example.finbot.Parsers.ExpenseParserFacade;
 import org.example.finbot.Parsers.GigaChatExpenseParser;
+import org.example.finbot.TrackingService.Entityes.Category;
 import org.example.finbot.TrackingService.Entityes.Transaction;
 import org.example.finbot.TrackingService.Entityes.User;
+import org.example.finbot.UserSessionService.UserSession;
+import org.example.finbot.UserSessionService.UserSessionService;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.telegram.telegrambots.meta.api.objects.Update;
@@ -14,20 +18,25 @@ import java.time.LocalDateTime;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
+@Slf4j
 @Service
 public class TrackingService {
     private final UserRepository userRepository;
     private final TransactionRepository transactionRepository;
     private ExpenseParserFacade expenseParserFacade;
+    private final UserSessionService userSessionService;
 
     @Autowired
     public TrackingService(UserRepository userRepository,
                            TransactionRepository transactionRepository,
-                           ExpenseParserFacade expenseParserFacade) {
+                           ExpenseParserFacade expenseParserFacade,
+                           UserSessionService userSessionService) {
         this.userRepository = userRepository;
         this.transactionRepository = transactionRepository;
         this.expenseParserFacade = expenseParserFacade;
+        this.userSessionService = userSessionService;
     }
 
     public String commandStart(Update update) {
@@ -71,6 +80,7 @@ public class TrackingService {
                 result.category()
         );
         transactionRepository.save(transaction);
+        userSessionService.setLastTransaction(userId, transaction.getId(), update.getMessage().getChatId());
         String parseType = result.source() == ExpenseParserFacade.Source.REGEX ? "⚡" : "🤖";
         return "Трата " + result.amount() + " рублей успешно добавлена в категорию " + result.category().getDisplayName() +
                 "\n" + parseType;
@@ -102,5 +112,43 @@ public class TrackingService {
                 .forEach(entry -> sb.append(entry.getKey() + ": " + entry.getValue() + "\n"));
 
         return sb.toString();
+    }
+
+    public boolean deleteTransaction(Long userId, Long chatId) {
+        Long lastTransactionId = userSessionService.getLastTransaction(userId);
+
+        if (lastTransactionId == null) {
+            log.error("Not found last transaction for userId: " + userId);
+            return false;
+        }
+
+        transactionRepository.deleteById(lastTransactionId);
+
+        userSessionService.clearSession(userId);
+        log.info("Deleted last transaction for userId: " + userId);
+        return true;
+    }
+
+    public boolean updateTransactionCategory(Long userId, String categoryName) {
+        Long lastTransactionId = userSessionService.getLastTransaction(userId);
+
+        if (lastTransactionId == null) {
+            log.error("Not found last transaction for userId: " + userId);
+            return false;
+        }
+
+        Optional<Transaction> transaction = transactionRepository.findById(lastTransactionId);
+        if (transaction.isEmpty()) {
+            log.error("Not found last transaction for userId: " + userId);
+            return false;
+        }
+
+        Transaction transactionToUpdate = transaction.get();
+        transactionToUpdate.setCategory(Category.valueOf(categoryName));
+        transactionRepository.save(transactionToUpdate);
+
+        log.info("Updated transaction {} category to {} for user {}",
+                lastTransactionId, categoryName, userId);
+        return true;
     }
 }
