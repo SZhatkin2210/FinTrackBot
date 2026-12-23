@@ -23,31 +23,35 @@ public class ExpenseParserFacade {
         this.normalizator = normalizator;
     }
 
-    public ParseResult parse(String userText) {
+    public ParseResult tryRegexParse(String userText){
         var regexResult = regexParser.tryParse(userText);
         if (regexResult != null && regexResult.category() != null) {
             log.info("text: " + userText + "parse is successful, parsingType is - Regex");
             return new ParseResult(regexResult.amount(),
-                                    regexResult.category(),
-                                    Source.REGEX
+                    regexResult.category(),
+                    Source.REGEX
             );
         }else{
             log.info("Regex parser MISS from text: " + userText);
+            return null;
         }
+    }
 
+    public ParseResult tryLlmParse(String userText) {
         BigDecimal amount = regexParser.getAmount(userText);
         if (amount == null) {
             log.info("Amount is null: " + userText);
             return null;
         }
-        String normalizedText = normalizator.NormalizeText(userText);
 
+        String normalizedText = normalizator.NormalizeText(userText);
         if (normalizedText.isBlank()) {
             log.info("userText: " + userText + " is empty before normalizing");
             return null;
         }else{
             log.info("normalizedText: " + normalizedText);
         }
+
         var llmResult = llmParser.parseCategory(userText, normalizedText);
         if (llmResult != null) {
             log.info("text: " + userText + "parse is successful, parsingType is - LLM");
@@ -59,7 +63,6 @@ public class ExpenseParserFacade {
         }else{
             log.info("LLM parser MISS from text: " + userText);
         }
-
         return null;
     }
 

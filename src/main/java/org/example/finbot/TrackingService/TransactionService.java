@@ -3,36 +3,37 @@ package org.example.finbot.TrackingService;
 import jakarta.transaction.Transactional;
 import lombok.extern.slf4j.Slf4j;
 import org.example.finbot.Parsers.ExpenseParserFacade;
-import org.example.finbot.Parsers.GigaChatExpenseParser;
 import org.example.finbot.TrackingService.Entityes.Category;
 import org.example.finbot.TrackingService.Entityes.Transaction;
 import org.example.finbot.TrackingService.Entityes.User;
-import org.example.finbot.UserSessionService.UserSession;
+import org.example.finbot.TrackingService.Repositoryes.TransactionRepository;
+import org.example.finbot.TrackingService.Repositoryes.UserRepository;
 import org.example.finbot.UserSessionService.UserSessionService;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Service;
 import org.telegram.telegrambots.meta.api.objects.Update;
 
-import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 
 @Slf4j
 @Service
-public class TrackingService {
+public class TransactionService {
     private final UserRepository userRepository;
     private final TransactionRepository transactionRepository;
     private ExpenseParserFacade expenseParserFacade;
     private final UserSessionService userSessionService;
 
     @Autowired
-    public TrackingService(UserRepository userRepository,
-                           TransactionRepository transactionRepository,
-                           ExpenseParserFacade expenseParserFacade,
-                           UserSessionService userSessionService) {
+    public TransactionService(UserRepository userRepository,
+                              TransactionRepository transactionRepository,
+                              ExpenseParserFacade expenseParserFacade,
+                              UserSessionService userSessionService) {
         this.userRepository = userRepository;
         this.transactionRepository = transactionRepository;
         this.expenseParserFacade = expenseParserFacade;
@@ -57,33 +58,45 @@ public class TrackingService {
     }
 
     @Transactional
-    public String commandAdd(Update update) {
+    public ProccesResult regexProcces(Update update) {
         var message = update.getMessage();
         String text = message.getText();
-        var result = expenseParserFacade.parse(text);
-        if(result == null){
-            return "Я тебя не понял" + "\n" + "Попробуй ввести более понятное сообщение" +
-                    "\n" + "Например \"Магазин 500\"";
-        }
         Long userId = message.getFrom().getId();
-        if(!userRepository.findById(userId).isPresent()){
-            User user = new User(
-                    userId,
-                    message.getFrom().getFirstName(),
-                    message.getFrom().getUserName()
-            );
-            userRepository.save(user);
+        Long chatId = message.getChatId();
+
+        var result = expenseParserFacade.tryRegexParse(text);
+        if(result != null){
+            Transaction transaction = saveTransaction(userId, result, chatId);
+            return ProccesResult.success(transaction.getId(), result);
         }
-        Transaction transaction = new Transaction(
-                userId,
-                result.amount(),
-                result.category()
+
+        return ProccesResult.failed();
+    }
+
+    @Transactional
+    @Async("telegramExecutor")
+    public CompletableFuture<ProccesResult> llmProcces(Update update) {
+        var message = update.getMessage();
+        String text = message.getText();
+        Long userId = message.getFrom().getId();
+        Long chatId = message.getChatId();
+
+        var result = expenseParserFacade.tryLlmParse(text);
+        if(result != null){
+            Transaction transaction = saveTransaction(userId, result, chatId);
+            return CompletableFuture.completedFuture(ProccesResult.success(transaction.getId(), result));
+        }
+
+        return CompletableFuture.completedFuture(ProccesResult.failed());
+    }
+
+    private Transaction saveTransaction(Long userId, ExpenseParserFacade.ParseResult result, Long chatId) {
+        userRepository.findOrCreateByTelegramId(userId);
+        Transaction transaction = transactionRepository.save(
+                new Transaction(userId, result.amount(), result.category())
         );
-        transactionRepository.save(transaction);
-        userSessionService.setLastTransaction(userId, transaction.getId(), update.getMessage().getChatId());
-        String parseType = result.source() == ExpenseParserFacade.Source.REGEX ? "⚡" : "🤖";
-        return "Трата " + result.amount() + " рублей успешно добавлена в категорию " + result.category().getDisplayName() +
-                "\n" + parseType;
+        userSessionService.setLastTransaction(userId, transaction.getId(), chatId);
+        return transaction;
     }
 
     public String getAllTransactionToDay(Update update) {
