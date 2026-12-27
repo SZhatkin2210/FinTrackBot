@@ -12,8 +12,6 @@ import org.springframework.stereotype.Service;
 @Setter
 public class UserSession {
 
-    private Long lastTransactionId;
-
-    private Long chatId;
+    private Long transactionId;
 
 }

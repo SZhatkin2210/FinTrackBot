@@ -67,7 +67,7 @@ public class RedisCacheConfig {
         return builder -> builder
                 .withCacheConfiguration("user_sessions",
                         RedisCacheConfiguration.defaultCacheConfig()
-                                .entryTtl(Duration.ofMinutes(10))
+                                .entryTtl(Duration.ofHours(5))
                                 .serializeKeysWith(RedisSerializationContext.SerializationPair.fromSerializer(new StringRedisSerializer()))
                                 .serializeValuesWith(RedisSerializationContext.SerializationPair.fromSerializer(serializer)))
                 .withCacheConfiguration("llm_categories",

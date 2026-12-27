@@ -21,19 +21,16 @@ public class TelegramService {
         this.buttonCreator = buttonCreator;
     }
 
-    // === ФАБРИКА СООБЩЕНИЙ ===
-
-    /**
-     * Сообщение об успешной трате.
-     */
     public SendMessage createExpenseMessage(Long chatId,
                                             BigDecimal amount,
                                             Category category,
                                             ExpenseParserFacade.Source source) {
         String badge = source == ExpenseParserFacade.Source.REGEX ? "⚡" : "🤖";
         String text = String.format(
-                "%s Трата %s ₽ в категории «%s»",
-                badge, amount, category.getDisplayName()
+                "%s Готово!\n\n" +
+                        "💰 %s ₽\n" +
+                        "📂 %s\n\n",
+                badge.equals("⚡") ? "⚡️" : "🤖", amount, category.getDisplayName()
         );
 
         SendMessage msg = new SendMessage();
@@ -43,9 +40,6 @@ public class TelegramService {
         return msg;
     }
 
-    /**
-     * Сообщение "обрабатываю" для async.
-     */
     public SendMessage createWaitingMessage(Long chatId) {
         SendMessage msg = new SendMessage();
         msg.setChatId(chatId);
@@ -53,13 +47,24 @@ public class TelegramService {
         return msg;
     }
 
-    /**
-     * Сообщение об ошибке распознавания.
-     */
     public SendMessage createUnknownMessage(Long chatId) {
         SendMessage msg = new SendMessage();
         msg.setChatId(chatId);
         msg.setText("🤔 Не смог распознать трату.\nПопробуй: «Магазин 500»");
+        return msg;
+    }
+
+    public SendMessage createStatsToDay(Long chatId, String text) {
+        SendMessage msg = new SendMessage();
+        msg.setChatId(chatId);
+        msg.setText(text);
+        return msg;
+    }
+
+    public SendMessage createMessage(Long chatId, String text) {
+        SendMessage  msg = new SendMessage();
+        msg.setChatId(chatId);
+        msg.setText(text);
         return msg;
     }
 
@@ -117,11 +122,20 @@ public class TelegramService {
     public EditMessageText createCategoryChangedMessage(Long chatId,
                                                         Integer messageId,
                                                         Category category,
-                                                        boolean success) {
-        String text = success
-                ? "✅ Категория изменена на «" + category.getDisplayName() + "»"
-                : "⚠️ Не удалось изменить категорию";
-        return createEditMessage(chatId, messageId, text, null);
+                                                        int amount) {
+        String text;
+        if(amount != -1){
+            text = String.format(
+                    "Готово!\n\n" +
+                            "💰 %s ₽\n" +
+                            "📂 %s\n\n",
+                    amount, category.getDisplayName()
+            );
+        }else{
+            text = "⚠️ Не удалось изменить категорию";
+        }
+
+        return createEditMessage(chatId, messageId, text, buttonCreator.createModifierButtons());
     }
 
     // === УТИЛИТЫ ===

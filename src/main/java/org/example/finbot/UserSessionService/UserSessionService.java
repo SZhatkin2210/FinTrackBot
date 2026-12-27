@@ -24,44 +24,29 @@ public class UserSessionService {
         return cacheManager.getCache(CACHE_NAME);
     }
 
-    public UserSession getSession(Long userId){
+    public Long getTransactionId(String key){
         Cache cache = getCache();
 
-        Cache.ValueWrapper wrapper = cache.get(userId);
+        Cache.ValueWrapper wrapper = cache.get(key);
 
         if (wrapper != null) {
-            log.info("Getting UserSession from cache for userId {}", userId);
-            return (UserSession) wrapper.get();
+            log.info("Getting transactionId {} from cache for key {}", wrapper.get(), key);
+            // ✅ Стало (работает и с Integer, и с Long)
+            Object value = wrapper.get();
+            if (value instanceof Number number) {
+                return number.longValue();
+            }
         }
-
-        log.info("Getting new UserSession for userId{}", userId);
-        UserSession userSession = new UserSession();
-        cache.put(userId, userSession);
-        return userSession;
+        return null;
     }
 
-    public UserSession setLastTransaction(Long userId, Long transactionId, Long chatId){
+    public void addTransaction(String key, Long transactionId){
         Cache cache = getCache();
-        UserSession session = getSession(userId);
-        session.setChatId(chatId);
-        session.setLastTransactionId(transactionId);
-        cache.put(userId, session);
-        return session;
+        cache.put(key, transactionId);
     }
 
-    public Long getLastTransaction(Long userId){
-        UserSession session = getSession(userId);
-        return session != null ? session.getLastTransactionId() :  null;
-    }
-
-    public Long getChatId(Long userId){
-        UserSession session = getSession(userId);
-        return session != null ? session.getChatId() : null;
-    }
-
-    public void clearSession(Long userId){
+    public void clearTransaction(String key){
         Cache cache = getCache();
-        cache.evict(userId);
+        cache.evict(key);
     }
-
 }

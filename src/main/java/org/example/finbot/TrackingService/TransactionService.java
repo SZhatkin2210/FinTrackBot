@@ -3,9 +3,11 @@ package org.example.finbot.TrackingService;
 import jakarta.transaction.Transactional;
 import lombok.extern.slf4j.Slf4j;
 import org.example.finbot.Parsers.ExpenseParserFacade;
+import org.example.finbot.TrackingService.Entityes.ActiveMessageEntity;
 import org.example.finbot.TrackingService.Entityes.Category;
 import org.example.finbot.TrackingService.Entityes.Transaction;
 import org.example.finbot.TrackingService.Entityes.User;
+import org.example.finbot.TrackingService.Repositoryes.ActiveMessageRepository;
 import org.example.finbot.TrackingService.Repositoryes.TransactionRepository;
 import org.example.finbot.TrackingService.Repositoryes.UserRepository;
 import org.example.finbot.UserSessionService.UserSessionService;
@@ -15,10 +17,8 @@ import org.springframework.stereotype.Service;
 import org.telegram.telegrambots.meta.api.objects.Update;
 
 import java.time.LocalDateTime;
-import java.util.HashMap;
-import java.util.List;
-import java.util.Map;
-import java.util.Optional;
+import java.time.format.TextStyle;
+import java.util.*;
 import java.util.concurrent.CompletableFuture;
 
 @Slf4j
@@ -28,16 +28,19 @@ public class TransactionService {
     private final TransactionRepository transactionRepository;
     private ExpenseParserFacade expenseParserFacade;
     private final UserSessionService userSessionService;
+    private final ActiveMessageService activeMessageService;
 
     @Autowired
     public TransactionService(UserRepository userRepository,
                               TransactionRepository transactionRepository,
                               ExpenseParserFacade expenseParserFacade,
-                              UserSessionService userSessionService) {
+                              UserSessionService userSessionService,
+                              ActiveMessageService activeMessageService) {
         this.userRepository = userRepository;
         this.transactionRepository = transactionRepository;
         this.expenseParserFacade = expenseParserFacade;
         this.userSessionService = userSessionService;
+        this.activeMessageService = activeMessageService;
     }
 
     public String commandStart(Update update) {
@@ -62,11 +65,11 @@ public class TransactionService {
         var message = update.getMessage();
         String text = message.getText();
         Long userId = message.getFrom().getId();
-        Long chatId = message.getChatId();
+        Integer messageId = message.getMessageId();
 
         var result = expenseParserFacade.tryRegexParse(text);
         if(result != null){
-            Transaction transaction = saveTransaction(userId, result, chatId);
+            Transaction transaction = saveTransaction(userId, result, messageId);
             return ProccesResult.success(transaction.getId(), result);
         }
 
@@ -79,23 +82,24 @@ public class TransactionService {
         var message = update.getMessage();
         String text = message.getText();
         Long userId = message.getFrom().getId();
-        Long chatId = message.getChatId();
+        Integer messageId = message.getMessageId();
 
         var result = expenseParserFacade.tryLlmParse(text);
         if(result != null){
-            Transaction transaction = saveTransaction(userId, result, chatId);
+            Transaction transaction = saveTransaction(userId, result, messageId);
             return CompletableFuture.completedFuture(ProccesResult.success(transaction.getId(), result));
         }
 
         return CompletableFuture.completedFuture(ProccesResult.failed());
     }
 
-    private Transaction saveTransaction(Long userId, ExpenseParserFacade.ParseResult result, Long chatId) {
+    private Transaction saveTransaction(Long userId, ExpenseParserFacade.ParseResult result, Integer messageId) {
         userRepository.findOrCreateByTelegramId(userId);
         Transaction transaction = transactionRepository.save(
                 new Transaction(userId, result.amount(), result.category())
         );
-        userSessionService.setLastTransaction(userId, transaction.getId(), chatId);
+        String key = userId + "_" + (messageId + 1);
+        userSessionService.addTransaction(key, transaction.getId());
         return transaction;
     }
 
@@ -107,53 +111,125 @@ public class TransactionService {
         LocalDateTime startDay = now.toLocalDate().atStartOfDay();
         LocalDateTime endDay = startDay.plusDays(1);
 
-        List<Transaction> transactionList = transactionRepository.findByUserIdInToDay(
-                userId, startDay, endDay
-        );
+        Map<String, int[]> map = getTransactionsByDate(userId, startDay, endDay);
 
-        Map<String, Integer> map = new HashMap<>();
-
-        for(Transaction transaction : transactionList){
-            map.merge(transaction.getCategory().getDisplayName(), transaction.getAmount().intValue(), Integer::sum);
+        if (map.isEmpty()) {
+            return "Сегодня у вас еще не было транзакций";
         }
-
-        String start = "Ваши траты по категориям за сегодня: " + "\n" ;
         StringBuilder sb = new StringBuilder();
-        sb.append(start);
-        map.entrySet().stream()
-                .sorted(Map.Entry.comparingByValue())
-                .forEach(entry -> sb.append(entry.getKey() + ": " + entry.getValue() + "\n"));
+        sb.append("📅 Сегодня\n");
+        sb.append("━━━━━━━━━━━━━━━\n");
 
+        map.entrySet().stream()
+                .sorted(Map.Entry.<String, int[]>comparingByValue((a, b) -> Integer.compare(b[0], a[0])))
+                .forEach(entry -> {
+                    Category category = Category.fromDisplayName(entry.getKey());
+                    String emoji = category != null ? category.getEmoji() : "💸";
+                    int sum = entry.getValue()[0];
+                    int count = entry.getValue()[1];
+
+                    sb.append(emoji).append(" ").append(entry.getKey())
+                            .append(": ").append(sum).append(" ₽")
+                            .append(" (").append(count).append(" шт.)\n");
+                });
+
+// Считаем итоги отдельно (без лямбды)
+        int totalSum = map.values().stream().mapToInt(arr -> arr[0]).sum();
+        int totalCount = map.values().stream().mapToInt(arr -> arr[1]).sum();
+
+        sb.append("━━━━━━━━━━━━━━━\n");
+        sb.append("💰 Итого: ").append(totalSum).append(" ₽ (").append(totalCount).append(" транзакций)");
         return sb.toString();
     }
 
-    public boolean deleteTransaction(Long userId, Long chatId) {
-        Long lastTransactionId = userSessionService.getLastTransaction(userId);
+    public String getAllTransactionToMonth(Update update) {
+        var message = update.getMessage();
+        Long userId = message.getFrom().getId();
 
-        if (lastTransactionId == null) {
-            log.error("Not found last transaction for userId: " + userId);
+        LocalDateTime now = LocalDateTime.now();
+        LocalDateTime startMonth = now.withDayOfMonth(1).toLocalDate().atStartOfDay();
+        LocalDateTime endMonth = now;
+
+        Map<String, int[]> map = getTransactionsByDate(userId, startMonth, endMonth);
+        if (map.isEmpty()) {
+            return "В этом месяце у вас еще не было транзакций";
+        }
+        int sum = map.values().stream().map(e -> e[0]).mapToInt(Integer::intValue).sum();
+
+        StringBuilder sb = new StringBuilder();
+        sb.append("📅 Статистика за ").append(now.getMonth().getDisplayName(TextStyle.FULL_STANDALONE, new Locale("ru"))).append("\n");
+        sb.append("━━━━━━━━━━━━━━━━━━\n");
+
+        map.entrySet().stream()
+
+                .sorted(Map.Entry.<String, int[]>comparingByValue((a, b) -> Integer.compare(b[0], a[0])))
+                .forEach(entry -> {
+                    int percent = Math.round((float) entry.getValue()[0] / sum * 100);
+                    Category category = Category.fromDisplayName(entry.getKey());
+                    String emoji = category != null ? category.getEmoji() : "💸";
+                    int filled = (percent + 5) / 10;  // округление вверх, 10 блоков
+                    int empty = 10 - filled;
+                    String bars = "\uD83D\uDFE9".repeat(filled) + "⬜".repeat(empty);
+
+                    sb.append(emoji).append(" ").append(entry.getKey())
+                            .append(": ").append(entry.getValue()[0]).append(" ₽")
+                            .append(" (").append(percent).append("%)\n")
+                            .append("   ").append(bars).append("\n");
+                });
+
+        sb.append("━━━━━━━━━━━━━━━━━━\n");
+        sb.append("💰 Итого: ").append(sum).append(" ₽\n");
+        sb.append("🧾 Категорий: ").append(map.size());
+        return sb.toString();
+    }
+
+    public Map<String, int[]> getTransactionsByDate(Long userId, LocalDateTime startDate, LocalDateTime endDate) {
+        List<Transaction> transactionList = transactionRepository.findByUserIdInToDay(
+                userId, startDate, endDate
+        );
+        Map<String, int[]> map = new HashMap<>();
+
+        for (Transaction transaction : transactionList) {
+            String category = transaction.getCategory().getDisplayName();
+            int amount = transaction.getAmount().intValue();
+
+            int[] current = map.getOrDefault(category, new int[]{0, 0});
+            current[0] += amount;  // сумма
+            current[1]++;          // количество
+            map.put(category, current);
+        }
+        return map;
+    }
+
+    public boolean deleteTransaction(Long userId, Integer messageId){
+        String key = userId + "_" + messageId;
+        Long transactionId = userSessionService.getTransactionId(key);
+
+        if (transactionId == null) {
+            log.error("Not found transaction for key: " + key);
             return false;
         }
 
-        transactionRepository.deleteById(lastTransactionId);
+        transactionRepository.deleteById(transactionId);
 
-        userSessionService.clearSession(userId);
-        log.info("Deleted last transaction for userId: " + userId);
+        userSessionService.clearTransaction(key);
+        log.info("Deleted transaction for key: " + key);
         return true;
     }
 
-    public boolean updateTransactionCategory(Long userId, String categoryName) {
-        Long lastTransactionId = userSessionService.getLastTransaction(userId);
+    public int updateTransactionCategory(Long userId, Integer messageId, String categoryName) {
+        String key = userId + "_" + messageId;
+        Long transactionId = userSessionService.getTransactionId(key);
 
-        if (lastTransactionId == null) {
-            log.error("Not found last transaction for userId: " + userId);
-            return false;
+        if (transactionId == null) {
+            log.error("Not found transaction for key: " + key);
+            return -1;
         }
 
-        Optional<Transaction> transaction = transactionRepository.findById(lastTransactionId);
+        Optional<Transaction> transaction = transactionRepository.findById(transactionId);
         if (transaction.isEmpty()) {
-            log.error("Not found last transaction for userId: " + userId);
-            return false;
+            log.error("Not found transaction for key: " + key);
+            return -1;
         }
 
         Transaction transactionToUpdate = transaction.get();
@@ -161,7 +237,7 @@ public class TransactionService {
         transactionRepository.save(transactionToUpdate);
 
         log.info("Updated transaction {} category to {} for user {}",
-                lastTransactionId, categoryName, userId);
-        return true;
+                transactionId, categoryName, userId);
+        return transactionToUpdate.getAmount().intValue();
     }
 }

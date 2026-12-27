@@ -1,6 +1,7 @@
 package org.example.finbot;
 
 import lombok.extern.slf4j.Slf4j;
+import org.example.finbot.TrackingService.ActiveMessageService;
 import org.example.finbot.TrackingService.Entityes.Category;
 import org.example.finbot.TrackingService.ProccesResult;
 import org.example.finbot.TrackingService.TelegramService;
@@ -18,25 +19,28 @@ import org.telegram.telegrambots.meta.exceptions.TelegramApiException;
 
 @Component
 @Slf4j
-public class FinBot extends TelegramLongPollingBot {
+public class FinBot extends TelegramLongPollingBot implements MessageSender{
     private final String token;
     private final String botName;
 
     private final TransactionService transactionService;
     private final ButtonCreator buttonCreator;
     private final TelegramService telegramService;
+    private final ActiveMessageService activeMessageService;
 
     @Autowired
     public FinBot(@Value("${bot.token}") String token,
                   @Value("${bot.name}") String botName,
                   TransactionService trackingService,
                   ButtonCreator buttonCreator,
-                  TelegramService telegramService) {
+                  TelegramService telegramService,
+                  ActiveMessageService activeMessageService) {
         this.token = token;
         this.botName = botName;
         this.transactionService = trackingService;
         this.buttonCreator = buttonCreator;
         this.telegramService = telegramService;
+        this.activeMessageService = activeMessageService;
         log.info("FinBot initiated");
     }
 
@@ -63,41 +67,60 @@ public class FinBot extends TelegramLongPollingBot {
 
         var message = update.getMessage();
         Long chatId = message.getChatId();
+        Long userId = message.getFrom().getId();
         String text = message.getText();
 
-        if(text.startsWith("/")){
+        if (text == null) return;
+
+        if (text.startsWith("/")) {
             handleCommand(chatId, text, update);
+            return;  // ← ВАЖНО: выход после команды
         }
 
-        Message sent = null;
+        // === Regex (синхронно) ===
         ProccesResult resultRegex = transactionService.regexProcces(update);
-        if(resultRegex.isSuccess()){
+        if (resultRegex.isSuccess()) {
             SendMessage sendMessage = telegramService.createExpenseMessage(
                     chatId,
                     resultRegex.getAmount(),
                     resultRegex.getCategory(),
-                    resultRegex.getSource());
-            executeSilent(sendMessage);
-        }else{
-            SendMessage waitingMessage = telegramService.createWaitingMessage(chatId);
-            sent = executeSilent(waitingMessage);
+                    resultRegex.getSource()
+            );
+            Message sent = sendMessage(sendMessage);
+
+            // Создаём ActiveMessageEntity после успешной отправки
+            if (sent != null) {
+                activeMessageService.createActiveMessage(
+                        userId,
+                        resultRegex.getTransactionId(),
+                        chatId,
+                        sent.getMessageId(),
+                        sendMessage.getText()
+                );
+            }
+            return;  // ← выход, LLM не нужен
         }
 
-        if(sent != null){
-            Integer waitingMessageId = sent.getMessageId();
+        // === LLM (асинхронно) ===
+        SendMessage waitingMessage = telegramService.createWaitingMessage(chatId);
+        Message sent = sendMessage(waitingMessage);
+
+        if (sent != null) {
+            final Integer waitingMessageId = sent.getMessageId();  // ← final для лямбды
 
             transactionService.llmProcces(update)
                     .thenAccept(result -> {
                         EditMessageText editMessage;
-                        if(!result.isSuccess()){
-                             editMessage = telegramService.createUnknownMessage(
-                                     chatId,
-                                     waitingMessageId
-                             );
-                        }else{
+                        if (!result.isSuccess()) {
+                            editMessage = telegramService.createUnknownMessage(
+                                    chatId, waitingMessageId
+                            );
+                            sendMessage(editMessage);
+                        } else {
                             String responseText = String.format(
                                     "🤖 Трата %s ₽ в категории «%s»",
-                                    result.getAmount(), result.getCategory().getDisplayName());
+                                    result.getAmount(), result.getCategory().getDisplayName()
+                            );
 
                             editMessage = telegramService.createEditMessage(
                                     chatId,
@@ -105,12 +128,31 @@ public class FinBot extends TelegramLongPollingBot {
                                     responseText,
                                     buttonCreator.createModifierButtons()
                             );
-                        }
+                            Message edited = sendMessage(editMessage);
 
-                        executeSilent(editMessage);
+                            // Создаём ActiveMessageEntity после успешного редактирования
+                            if (edited != null) {
+
+                                activeMessageService.createActiveMessage(
+                                        userId,
+                                        result.getTransactionId(),
+                                        chatId,
+                                        edited.getMessageId(),
+                                        responseText
+                                );
+                            }
+                        }
+                    })
+                    .exceptionally(e -> {
+                        log.error("Async LLM error", e);
+                        EditMessageText errorMsg = telegramService.createEditMessage(
+                                chatId, waitingMessageId,
+                                "⚠️ Ошибка обработки. Попробуй ещё раз.", null
+                        );
+                        sendMessage(errorMsg);
+                        return null;
                     });
         }
-
     }
 
     private void handleUpdateQuery(Update update) {
@@ -126,13 +168,13 @@ public class FinBot extends TelegramLongPollingBot {
                     EditMessageText message = telegramService.createCancelResultMessage(
                             chatId,
                             messageId,
-                            transactionService.deleteTransaction(userId, chatId));
-                    executeSilent(message);
+                            transactionService.deleteTransaction(userId, messageId));
+                sendMessage(message);
                 break;
             }
             case "changeCategory": {
                 EditMessageText message = telegramService.createCategorySelectionMessage(chatId, messageId);
-                executeSilent(message);
+                sendMessage(message);
                 break;
             }
             default: {
@@ -144,8 +186,8 @@ public class FinBot extends TelegramLongPollingBot {
                             chatId,
                             messageId,
                             category,
-                            transactionService.updateTransactionCategory(userId, categoryName));
-                    executeSilent(message);
+                            transactionService.updateTransactionCategory(userId, messageId, categoryName));
+                    sendMessage(message);
                 }
                 break;
             }
@@ -161,35 +203,28 @@ public class FinBot extends TelegramLongPollingBot {
     }
 
     private void handleCommand(Long chatId, String text, Update update) {
-        String response = switch (text) {
-            case "/start" -> transactionService.commandStart(update);
-            case "/today", "/stats" -> transactionService.getAllTransactionToDay(update);
-            case "/help" -> getHelpMessage();
-            default -> "Неизвестная команда. Доступные: /start, /today, /help";
+        SendMessage message = switch (text) {
+            case "/start" -> telegramService.createMessage(
+                    chatId,
+                    transactionService.commandStart(update));
+            case "/today", "/stats" -> telegramService.createStatsToDay(
+                    chatId,
+                    transactionService.getAllTransactionToDay(update));
+            case "/tomonth" -> telegramService.createMessage(
+                    chatId,
+                    transactionService.getAllTransactionToMonth(update)
+            );
+            case "/help" -> telegramService.createMessage(chatId, getHelpMessage());
+            default -> telegramService.createMessage(
+                    chatId,
+                    "Неизвестная команда. Доступные: /start, /today, /help");
         };
-        executeSilent(new SendMessage(chatId.toString(), response));
+        sendMessage(message);
     }
 
     /**
      * Безопасный execute — логирует ошибку, но не падает.
      */
-    private Message executeSilent(SendMessage msg) {
-        try {
-            return execute(msg);
-        } catch (TelegramApiException e) {
-            log.error("Failed to send message to chat {}", msg.getChatId(), e);
-            return null;
-        }
-    }
-
-    private EditMessageText executeSilent(EditMessageText msg) {
-        try {
-            return (EditMessageText) execute(msg);
-        } catch (TelegramApiException e) {
-            log.error("Failed to edit message in chat {}", msg.getChatId(), e);
-            return null;
-        }
-    }
 
     private String getHelpMessage() {
         return """
@@ -206,5 +241,25 @@ public class FinBot extends TelegramLongPollingBot {
                 /stats — статистика
                 /help — эта справка
                 """;
+    }
+
+    @Override
+    public Message sendMessage(SendMessage msg) {
+        try {
+            return execute(msg);
+        } catch (TelegramApiException e) {
+            log.error("Failed to send message to chat {}", msg.getChatId(), e);
+            return null;
+        }
+    }
+
+    @Override
+    public Message sendMessage(EditMessageText msg) {
+        try {
+            return (Message) execute(msg);  // ← каст обязателен для EditMessageText
+        } catch (TelegramApiException e) {
+            log.error("Failed to edit message in chat {}", msg.getChatId(), e);
+            return null;
+        }
     }
 }
