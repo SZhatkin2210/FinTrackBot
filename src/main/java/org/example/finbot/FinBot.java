@@ -207,7 +207,7 @@ public class FinBot extends TelegramLongPollingBot implements MessageSender{
             case "/start" -> telegramService.createMessage(
                     chatId,
                     transactionService.commandStart(update));
-            case "/today", "/stats" -> telegramService.createStatsToDay(
+            case "/today" -> telegramService.createStatsToDay(
                     chatId,
                     transactionService.getAllTransactionToDay(update));
             case "/tomonth" -> telegramService.createMessage(
@@ -238,7 +238,7 @@ public class FinBot extends TelegramLongPollingBot implements MessageSender{
                 Команды:
                 /start — регистрация
                 /today — траты за сегодня
-                /stats — статистика
+                /tomonth — статистика за месяц
                 /help — эта справка
                 """;
     }
